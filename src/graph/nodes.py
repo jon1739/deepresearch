@@ -11,6 +11,17 @@ from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from langchain_core.runnables import RunnableConfig
 from langchain_core.tools import tool
 from langchain_mcp_adapters.client import MultiServerMCPClient
+# Command: LangGraph 中的核心控制对象。
+# 它允许节点在返回时同时做两件事：
+# 1. update: 更新图的状态（State）。
+# 2. goto: 指示图的控制流跳转到哪个节点（或结束）。
+# 这种机制替代了传统的返回字典更新状态 + 条件边（Conditional Edges）的路由方式，使得动态路由更加直观。
+#
+# interrupt: LangGraph 的 Human-in-the-loop (HITL) 机制的核心函数。
+# 调用 interrupt 会抛出一个特殊的异常，导致图的执行立即暂停。
+# 此时，当前的状态（Checkpoint）会被保存。
+# 当外部（如 API 用户）提供输入并恢复执行（Resume）时，interrupt 函数会返回用户提供的数据，
+# 代码从断点处继续执行。这用于实现“等待人工审批”、“请求用户输入”等场景。
 from langgraph.types import Command, interrupt
 
 from src.agents import create_agent
@@ -46,7 +57,17 @@ def handoff_to_planner(
     research_topic: Annotated[str, "The topic of the research task to be handed off."],
     locale: Annotated[str, "The user's detected language locale (e.g., en-US, zh-CN)."],
 ):
-    """Handoff to planner agent to do plan."""
+    """Handoff to planner agent to do plan.
+    
+    移交给规划者(Planner)代理进行规划。
+    
+    [LangChain 说明]
+    这是一个使用 @tool 装饰器定义的 LangChain 工具。
+    工具是 Agent 与外部世界交互的桥梁。在这里，它被用作一种“控制流工具”。
+    LLM 实际上不会“执行”什么复杂逻辑，而是通过“调用”这个工具来发出信号。
+    LangGraph 或调用者会检测到这次工具调用（Tool Call），从而决定将流程路由到 planner 节点。
+    这种模式称为 "Tool-based Routing"（基于工具的路由）。
+    """
     # This tool is not returning anything: we're just using it
     # as a way for LLM to signal that it needs to hand off to planner agent
     return
@@ -59,14 +80,22 @@ def handoff_after_clarification(
         str, "The clarified research topic based on all clarification rounds."
     ],
 ):
-    """Handoff to planner after clarification rounds are complete. Pass all clarification history to planner for analysis."""
+    """Handoff to planner after clarification rounds are complete. Pass all clarification history to planner for analysis.
+    
+    在澄清回合完成后移交给规划者。
+    
+    [LangChain 说明]
+    同上，这是一个用于路由的工具。
+    它不仅用于触发状态转移，还携带了关键参数（clarified_research_topic），
+    这些参数会被提取并更新到 LangGraph 的状态（State）中。
+    """
     return
 
 
 def needs_clarification(state: dict) -> bool:
     """
-    Check if clarification is needed based on current state.
-    Centralized logic for determining when to continue clarification.
+    根据当前状态检查是否需要澄清。
+    用于判断何时继续澄清流程的集中逻辑。
     """
     if not state.get("enable_clarification", False):
         return False
@@ -75,8 +104,8 @@ def needs_clarification(state: dict) -> bool:
     is_clarification_complete = state.get("is_clarification_complete", False)
     max_clarification_rounds = state.get("max_clarification_rounds", 3)
 
-    # Need clarification if: enabled + has rounds + not complete + not exceeded max
-    # Use <= because after asking the Nth question, we still need to wait for the Nth answer
+    # 需要澄清的条件：已启用 + 有轮次 + 未完成 + 未超过最大轮次
+    # 使用 <= 是因为在提出第 N 个问题后，仍需要等待第 N 个回答
     return (
         clarification_rounds > 0
         and not is_clarification_complete
@@ -86,16 +115,19 @@ def needs_clarification(state: dict) -> bool:
 
 def preserve_state_meta_fields(state: State) -> dict:
     """
-    Extract meta/config fields that should be preserved across state transitions.
+    提取需要跨状态转换保留的元数据/配置字段。
     
-    These fields are critical for workflow continuity and should be explicitly
-    included in all Command.update dicts to prevent them from reverting to defaults.
+    这些字段对于工作流的连续性至关重要，应在所有 Command.update 字典中显式包含，
+    以防止它们在某些状态归并策略下丢失或重置。
+    
+    在 LangGraph 的状态更新中，如果不包含这些字段，它们可能会在某些状态归并策略下丢失或重置。
+    因此，每次返回 Command(update=...) 时，通常都需要包含这些字段。
     
     Args:
-        state: Current state object
+        state: 当前状态对象
         
     Returns:
-        Dict of meta fields to preserve
+        需要保留的元数据字段字典
     """
     return {
         "locale": state.get("locale", "en-US"),
@@ -111,14 +143,14 @@ def preserve_state_meta_fields(state: State) -> dict:
 
 def validate_and_fix_plan(plan: dict, enforce_web_search: bool = False) -> dict:
     """
-    Validate and fix a plan to ensure it meets requirements.
+    验证并修复计划以确保其满足要求。
 
     Args:
-        plan: The plan dict to validate
-        enforce_web_search: If True, ensure at least one step has need_search=true
+        plan: 要验证的计划字典
+        enforce_web_search: 如果为 True，确保至少有一个步骤的 need_search=true
 
     Returns:
-        The validated/fixed plan dict
+        验证/修复后的计划字典
     """
     if not isinstance(plan, dict):
         return plan
@@ -126,16 +158,16 @@ def validate_and_fix_plan(plan: dict, enforce_web_search: bool = False) -> dict:
     steps = plan.get("steps", [])
 
     # ============================================================
-    # SECTION 1: Repair missing step_type fields (Issue #650 fix)
+    # 部分 1: 修复缺失的 step_type 字段 (Issue #650 修复)
     # ============================================================
     for idx, step in enumerate(steps):
         if not isinstance(step, dict):
             continue
         
-        # Check if step_type is missing or empty
+        # 检查 step_type 是否缺失或为空
         if "step_type" not in step or not step.get("step_type"):
-            # Infer step_type based on need_search value
-            # Default to "analysis" for non-search steps (Issue #677: not all processing needs code)
+            # 根据 need_search 值推断 step_type
+            # 默认为 "analysis"（Issue #677: 并非所有处理都需要代码）
             inferred_type = "research" if step.get("need_search", False) else "analysis"
             step["step_type"] = inferred_type
             logger.info(
@@ -144,10 +176,10 @@ def validate_and_fix_plan(plan: dict, enforce_web_search: bool = False) -> dict:
             )
 
     # ============================================================
-    # SECTION 2: Enforce web search requirements
+    # 部分 2: 强制执行网络搜索要求
     # ============================================================
     if enforce_web_search:
-        # Check if any step has need_search=true (only check dict steps)
+        # 检查是否有任何步骤的 need_search=true（仅检查字典类型的步骤）
         has_search_step = any(
             step.get("need_search", False) 
             for step in steps 
@@ -155,15 +187,15 @@ def validate_and_fix_plan(plan: dict, enforce_web_search: bool = False) -> dict:
         )
 
         if not has_search_step and steps:
-            # Ensure first research step has web search enabled
+            # 确保第一个研究步骤启用网络搜索
             for idx, step in enumerate(steps):
                 if isinstance(step, dict) and step.get("step_type") == "research":
                     step["need_search"] = True
                     logger.info(f"Enforced web search on research step at index {idx}")
                     break
             else:
-                # Fallback: If no research step exists, convert the first step to a research step with web search enabled.
-                # This ensures that at least one step will perform a web search as required.
+                # 回退方案：如果不存在研究步骤，将第一个步骤转换为启用网络搜索的研究步骤。
+                # 这确保至少有一个步骤会执行网络搜索。
                 if isinstance(steps[0], dict):
                     steps[0]["step_type"] = "research"
                     steps[0]["need_search"] = True
@@ -171,7 +203,7 @@ def validate_and_fix_plan(plan: dict, enforce_web_search: bool = False) -> dict:
                         "Converted first step to research with web search enforcement"
                     )
         elif not has_search_step and not steps:
-            # Add a default research step if no steps exist
+            # 如果没有步骤，添加默认的研究步骤
             logger.warning("Plan has no steps. Adding default research step.")
             plan["steps"] = [
                 {
@@ -186,12 +218,24 @@ def validate_and_fix_plan(plan: dict, enforce_web_search: bool = False) -> dict:
 
 
 def background_investigation_node(state: State, config: RunnableConfig):
+    """
+    Background investigation node.
+    
+    [LangChain/LangGraph 说明]
+    - state (State): LangGraph 的状态对象，包含了当前图执行的上下文数据。
+    - config (RunnableConfig): LangChain 的运行时配置对象。
+      它可以传递 `configurable` 字典（用于动态配置参数，如 max_search_results），
+      也可以包含 `callbacks`、`tags`、`metadata` 等运行时控制信息。
+      在 LangGraph 中，每个节点函数都可以选择性地接收这个参数。
+    """
     logger.info("background investigation node is running.")
     configurable = Configuration.from_runnable_config(config)
     query = state.get("clarified_research_topic") or state.get("research_topic")
     background_investigation_results = []
     
     if SELECTED_SEARCH_ENGINE == SearchEngine.TAVILY.value:
+        # invoke: LangChain Runnable 接口的标准同步调用方法。
+        # 这里调用 LoggedTavilySearch 工具执行搜索。
         searched_content = LoggedTavilySearch(
             max_results=configurable.max_search_results
         ).invoke(query)
@@ -247,7 +291,21 @@ def background_investigation_node(state: State, config: RunnableConfig):
 def planner_node(
     state: State, config: RunnableConfig
 ) -> Command[Literal["human_feedback", "reporter"]]:
-    """Planner node that generate the full plan."""
+    """Planner node that generate the full plan.
+    
+    规划器节点：负责生成研究计划。
+    
+    Args:
+        state (State): 当前的图状态。
+        config (RunnableConfig): 运行时配置，包含 configurable 参数。
+        
+    Returns:
+        Command: LangGraph 指令对象。
+                 Command 是 LangGraph v0.2+ 引入的机制，用于在节点内部直接控制流向。
+                 - update: 指定要更新的状态字段。
+                 - goto: 指定下一个要执行的节点（"human_feedback" 或 "reporter"）。
+                 这比传统的返回状态字典然后依靠外部 Conditional Edge 判断要更内聚和直观。
+    """
     logger.info("Planner generating full plan with locale: %s", state.get("locale", "en-US"))
     configurable = Configuration.from_runnable_config(config)
     plan_iterations = state["plan_iterations"] if state.get("plan_iterations", 0) else 0
@@ -301,12 +359,19 @@ def planner_node(
 
     full_response = ""
     if AGENT_LLM_MAP["planner"] == "basic" and not configurable.enable_deep_thinking:
+        # invoke: LangChain Runnable 的同步调用方法。
+        # 它将输入（这里是 messages）发送给 LLM 并等待完整响应。
+        # 返回值通常是 AIMessage 对象。
         response = llm.invoke(messages)
         if hasattr(response, "model_dump_json"):
             full_response = response.model_dump_json(indent=4, exclude_none=True)
         else:
             full_response = get_message_content(response) or ""
     else:
+        # stream: LangChain Runnable 的流式调用方法。
+        # 它返回一个迭代器，逐步生成 LLM 的响应块 (Chunk)。
+        # 这对于需要实时向用户展示生成进度的场景非常有用。
+        # 每个 chunk 通常是 AIMessageChunk，包含部分内容 (content) 和增量元数据。
         response = llm.stream(messages)
         for chunk in response:
             full_response += chunk.content
@@ -353,6 +418,10 @@ def planner_node(
     if isinstance(curr_plan, dict) and curr_plan.get("has_enough_context"):
         logger.info("Planner response has enough context.")
         new_plan = Plan.model_validate(curr_plan)
+        # Command(update=..., goto=...): 更新状态并跳转
+        # 这里返回的 Command 指示 LangGraph：
+        # 1. 更新 messages 历史和 current_plan
+        # 2. 直接跳转到 "reporter" 节点（跳过人工反馈和研究步骤），因为上下文已足够
         return Command(
             update={
                 "messages": [AIMessage(content=full_response, name="planner")],
@@ -373,25 +442,24 @@ def planner_node(
 
 def extract_plan_content(plan_data: str | dict | Any) -> str:
     """
-    Safely extract plan content from different types of plan data.
+    从不同类型的计划数据中安全地提取计划内容。
     
     Args:
-        plan_data: The plan data which can be a string, AIMessage, or dict
+        plan_data: 计划数据，可以是字符串、AIMessage 或字典
         
     Returns:
-        str: The plan content as a string (JSON string for dict inputs, or 
-    extracted/original string for other types)
+        str: 计划内容字符串（字典输入返回 JSON 字符串，其他类型返回提取的/原始字符串）
     """
     if isinstance(plan_data, str):
-        # If it's already a string, return as is
+        # 如果已经是字符串，直接返回
         return plan_data
     elif hasattr(plan_data, 'content') and isinstance(plan_data.content, str):
-        # If it's an AIMessage or similar object with a content attribute
+        # 如果是 AIMessage 或类似对象，具有 content 属性
         logger.debug(f"Extracting plan content from message object of type {type(plan_data).__name__}")
         return plan_data.content
     elif isinstance(plan_data, dict):
-        # If it's already a dictionary, convert to JSON string
-        # Need to check if it's dict with content field (AIMessage-like)
+        # 如果已经是字典，转换为 JSON 字符串
+        # 需要检查是否是带有 content 字段的字典（类似 AIMessage）
         if "content" in plan_data:
             if isinstance(plan_data["content"], str):
                 logger.debug("Extracting plan content from dict with content field")
@@ -406,7 +474,7 @@ def extract_plan_content(plan_data: str | dict | Any) -> str:
             logger.debug("Converting plan dictionary to JSON string")
             return json.dumps(plan_data)
     else:
-        # For any other type, try to convert to string
+        # 对于其他任何类型，尝试转换为字符串
         logger.warning(f"Unexpected plan data type {type(plan_data).__name__}, attempting to convert to string")
         return str(plan_data)
 
@@ -414,13 +482,24 @@ def extract_plan_content(plan_data: str | dict | Any) -> str:
 def human_feedback_node(
     state: State, config: RunnableConfig
 ) -> Command[Literal["planner", "research_team", "reporter", "__end__"]]:
+    """Human feedback node.
+    
+    人类反馈节点：在生成计划后，暂停执行等待用户确认或修改计划。
+    利用 LangGraph 的 `interrupt` 机制实现 Human-in-the-loop。
+    """
     current_plan = state.get("current_plan", "")
-    # check if the plan is auto accepted
+    # 检查计划是否被自动接受
     auto_accepted_plan = state.get("auto_accepted_plan", False)
     if not auto_accepted_plan:
+        # interrupt: LangGraph 的特性，用于暂停图的执行并等待外部输入（通常是用户反馈）。
+        # 1. 当代码执行到 interrupt 时，执行会立即停止，LangGraph 会保存当前的 Checkpoint。
+        # 2. 对于外部调用者（如 API），这次运行看起来是"完成"的（或处于中断状态）。
+        # 3. 当外部调用者使用相同的 thread_id 并提供输入数据恢复（Resume）执行时，
+        #    代码会从 interrupt 这一行继续执行。
+        # 4. feedback 变量将接收到用户在 Resume 时提供的数据。
         feedback = interrupt("Please Review the Plan.")
 
-        # Handle None or empty feedback
+        # 处理空或 None 反馈
         if not feedback:
             logger.warning(f"Received empty or None feedback: {feedback}. Returning to planner for new plan.")
             return Command(
@@ -428,10 +507,10 @@ def human_feedback_node(
                 goto="planner"
             )
 
-        # Normalize feedback string
+        # 标准化反馈字符串
         feedback_normalized = str(feedback).strip().upper()
 
-        # if the feedback is not accepted, return the planner node
+        # 如果反馈未被接受，返回到 planner 节点
         if feedback_normalized.startswith("[EDIT_PLAN]"):
             logger.info(f"Plan edit requested by user: {feedback}")
             return Command(
@@ -452,31 +531,31 @@ def human_feedback_node(
                 goto="planner"
             )
 
-    # if the plan is accepted, run the following node
+    # 如果计划被接受，运行下一个节点
     plan_iterations = state["plan_iterations"] if state.get("plan_iterations", 0) else 0
     goto = "research_team"
     try:
-        # Safely extract plan content from different types (string, AIMessage, dict)
+        # 从不同类型中安全地提取计划内容（字符串、AIMessage、字典）
         original_plan = current_plan
         
-        # Repair the JSON output
+        # 修复 JSON 输出
         current_plan = repair_json_output(current_plan)
-        # parse the plan to dict
+        # 解析计划为字典
         current_plan = json.loads(current_plan)
         current_plan_content = extract_plan_content(current_plan)
         
-        # increment the plan iterations
+        # 增加计划迭代次数
         plan_iterations += 1
-        # parse the plan
+        # 解析计划
         new_plan = json.loads(repair_json_output(current_plan_content))
-        # Validate and fix plan to ensure web search requirements are met
+        # 验证并修复计划以确保满足网络搜索要求
         configurable = Configuration.from_runnable_config(config)
         new_plan = validate_and_fix_plan(new_plan, configurable.enforce_web_search)
     except (json.JSONDecodeError, AttributeError) as e:
         logger.warning(f"Failed to parse plan: {str(e)}. Plan data type: {type(current_plan).__name__}")
         if isinstance(current_plan, dict) and "content" in original_plan:
             logger.warning(f"Plan appears to be an AIMessage object with content field")
-        if plan_iterations > 1:  # the plan_iterations is increased before this check
+        if plan_iterations > 1:  # plan_iterations 在此检查前已增加
             return Command(
                 update=preserve_state_meta_fields(state),
                 goto="reporter"
@@ -487,14 +566,14 @@ def human_feedback_node(
                 goto="__end__"
             )
 
-    # Build update dict with safe locale handling
+    # 构建带有安全 locale 处理的更新字典
     update_dict = {
         "current_plan": Plan.model_validate(new_plan),
         "plan_iterations": plan_iterations,
         **preserve_state_meta_fields(state),
     }
     
-    # Only override locale if new_plan provides a valid value, otherwise use preserved locale
+    # 只有在 new_plan 提供有效值时才覆盖 locale，否则使用保留的 locale
     if new_plan.get("locale"):
         update_dict["locale"] = new_plan["locale"]
     
@@ -507,19 +586,29 @@ def human_feedback_node(
 def coordinator_node(
     state: State, config: RunnableConfig
 ) -> Command[Literal["planner", "background_investigator", "coordinator", "__end__"]]:
-    """Coordinator node that communicate with customers and handle clarification."""
+    """Coordinator node that communicate with customers and handle clarification.
+    
+    协调员节点：负责与用户沟通并处理需求澄清。
+    
+    Args:
+        state: LangGraph 的状态对象，包含消息历史和其他上下文
+        config: 运行时配置
+        
+    Returns:
+        Command: 包含状态更新和下一个节点的跳转指令
+    """
     logger.info("Coordinator talking.")
     configurable = Configuration.from_runnable_config(config)
 
-    # Check if clarification is enabled
+    # 检查是否启用澄清
     enable_clarification = state.get("enable_clarification", False)
     initial_topic = state.get("research_topic", "")
     clarified_topic = initial_topic
     # ============================================================
-    # BRANCH 1: Clarification DISABLED (Legacy Mode)
+    # 分支 1: 澄清已禁用（传统模式）
     # ============================================================
     if not enable_clarification:
-        # Use normal prompt with explicit instruction to skip clarification
+        # 使用带有明确跳过澄清指令的普通提示词
         messages = apply_prompt_template("coordinator", state, locale=state.get("locale", "en-US"))
         messages.append(
             {
@@ -528,7 +617,10 @@ def coordinator_node(
             }
         )
 
-        # Only bind handoff_to_planner tool
+        # 只绑定 handoff_to_planner 工具
+        # bind_tools: LangChain Runnable 方法。
+        # 将工具（Tools）绑定到 LLM 模型。这通常会将工具的 schema 转换为 OpenAI Functions/Tools 格式
+        # 并传递给模型 API，使模型知道它可以调用这些工具。
         tools = [handoff_to_planner]
         response = (
             get_llm_by_type(AGENT_LLM_MAP["coordinator"])
@@ -541,7 +633,7 @@ def coordinator_node(
         logger.info(f"Coordinator locale: {locale}")
         research_topic = state.get("research_topic", "")
 
-        # Process tool calls for legacy mode
+        # 处理传统模式的工具调用
         if response.tool_calls:
             try:
                 for tool_call in response.tool_calls:
@@ -552,7 +644,7 @@ def coordinator_node(
                         logger.info("Handing off to planner")
                         goto = "planner"
 
-                        # Extract research_topic if provided
+                        # 如果提供，提取 research_topic
                         if tool_args.get("research_topic"):
                             research_topic = tool_args.get("research_topic")
                         break
@@ -562,16 +654,16 @@ def coordinator_node(
                 goto = "planner"
 
     # ============================================================
-    # BRANCH 2: Clarification ENABLED (New Feature)
+    # 分支 2: 澄清已启用（新功能）
     # ============================================================
     else:
-        # Load clarification state
+        # 加载澄清状态
         clarification_rounds = state.get("clarification_rounds", 0)
         clarification_history = list(state.get("clarification_history", []) or [])
         clarification_history = [item for item in clarification_history if item]
         max_clarification_rounds = state.get("max_clarification_rounds", 3)
 
-        # Prepare the messages for the coordinator
+        # 为协调员准备消息
         state_messages = list(state.get("messages", []))
         messages = apply_prompt_template("coordinator", state, locale=state.get("locale", "en-US"))
 
@@ -589,7 +681,7 @@ def coordinator_node(
         else:
             latest_user_content = ""
 
-        # Add clarification status for first round
+        # 为第一轮添加澄清状态
         if clarification_rounds == 0:
             messages.append(
                 {
@@ -613,16 +705,16 @@ def coordinator_node(
 
         messages.append({"role": "system", "content": clarification_context})
 
-        # Bind both clarification tools - let LLM choose the appropriate one
+        # 绑定两个澄清工具 - 让 LLM 选择合适的一个
         tools = [handoff_to_planner, handoff_after_clarification]
 
-        # Check if we've already reached max rounds
+        # 检查是否已经达到最大轮次
         if clarification_rounds >= max_clarification_rounds:
-            # Max rounds reached - force handoff by adding system instruction
+            # 达到最大轮次 - 通过添加系统指令强制移交
             logger.warning(
                 f"Max clarification rounds ({max_clarification_rounds}) reached. Forcing handoff to planner. Using prepared clarified topic: {clarified_topic}"
             )
-            # Add system instruction to force handoff - let LLM choose the right tool
+            # 添加系统指令强制移交 - 让 LLM 选择正确的工具
             messages.append(
                 {
                     "role": "system",
@@ -637,7 +729,7 @@ def coordinator_node(
         )
         logger.debug(f"Current state messages: {state['messages']}")
 
-        # Initialize response processing variables
+        # 初始化响应处理变量
         goto = "__end__"
         locale = state.get("locale", "en-US")
         research_topic = (
@@ -648,32 +740,40 @@ def coordinator_node(
         if not clarified_topic:
             clarified_topic = research_topic
 
-        # --- Process LLM response ---
-        # No tool calls - LLM is asking a clarifying question
+        # --- 处理 LLM 响应 ---
+        # 无工具调用 - LLM 正在提出澄清问题
         if not response.tool_calls and response.content:
-            # Check if we've reached max rounds - if so, force handoff to planner
+            # 检查是否已达到最大轮次 - 如果是，强制移交给 planner
             if clarification_rounds >= max_clarification_rounds:
                 logger.warning(
                     f"Max clarification rounds ({max_clarification_rounds}) reached. "
                     "LLM didn't call handoff tool, forcing handoff to planner."
                 )
                 goto = "planner"
-                # Continue to final section instead of early return
+                # 继续到最后部分而不是提前返回
             else:
-                # Continue clarification process
+                # 继续澄清流程
                 clarification_rounds += 1
-                # Do NOT add LLM response to clarification_history - only user responses
+                # 不要将 LLM 响应添加到 clarification_history - 只记录用户响应
                 logger.info(
                     f"Clarification response: {clarification_rounds}/{max_clarification_rounds}: {response.content}"
                 )
 
-                # Append coordinator's question to messages
+                # 将协调员的问题追加到消息中
                 updated_messages = list(state_messages)
                 if response.content:
+                    # 注意：这里使用了 HumanMessage 且 name="coordinator"
+                    # 虽然这是 AI (Coordinator) 的输出，但在 LangGraph/LangChain 的某些对话模式中，
+                    # 或是为了让后续处理将其视为某种特定的"交互"消息，这里可能被设计为 HumanMessage。
+                    # name="coordinator" 明确标识了发送者身份。
                     updated_messages.append(
                         HumanMessage(content=response.content, name="coordinator")
                     )
 
+                # Command: 更新状态并控制流程
+                # __interrupt__: 设置中断，使执行暂停并将控制权交还给客户端（如等待用户输入）
+                # 这里返回 Command 且 goto 指向自己 (coordinator)，实现了循环提问的流程。
+                # 同时通过 __interrupt__ 暂停，等待用户回答下一个问题。
                 return Command(
                     update={
                         "messages": updated_messages,
@@ -690,23 +790,24 @@ def coordinator_node(
                     goto=goto,
                 )
         else:
-            # LLM called a tool (handoff) or has no content - clarification complete
+            # LLM 调用了工具（移交）或没有内容 - 澄清完成
             if response.tool_calls:
                 logger.info(
                     f"Clarification completed after {clarification_rounds} rounds. LLM called handoff tool."
                 )
             else:
                 logger.warning("LLM response has no content and no tool calls.")
-            # goto will be set in the final section based on tool calls
+            # goto 将在最后部分根据工具调用设置
 
     # ============================================================
-    # Final: Build and return Command
+    # 最后: 构建并返回 Command
     # ============================================================
     messages = list(state.get("messages", []) or [])
     if response.content:
+        # 同上，使用 HumanMessage(name="coordinator") 来记录 Coordinator 的响应
         messages.append(HumanMessage(content=response.content, name="coordinator"))
 
-    # Process tool calls for BOTH branches (legacy and clarification)
+    # 处理两个分支（传统和澄清）的工具调用
     if response.tool_calls:
         try:
             for tool_call in response.tool_calls:
@@ -735,29 +836,30 @@ def coordinator_node(
             logger.error(f"Error processing tool calls: {e}")
             goto = "planner"
     else:
-        # No tool calls detected - fallback to planner instead of ending
+        # 未检测到工具调用 - 回退到 planner 而不是结束
         logger.warning(
             "LLM didn't call any tools. This may indicate tool calling issues with the model. "
             "Falling back to planner to ensure research proceeds."
         )
-        # Log full response for debugging
+        # 记录完整响应以供调试
         logger.debug(f"Coordinator response content: {response.content}")
         logger.debug(f"Coordinator response object: {response}")
-        # Fallback to planner to ensure workflow continues
+        # 回退到 planner 以确保工作流继续
         goto = "planner"
 
-    # Apply background_investigation routing if enabled (unified logic)
+    # 如果启用，应用 background_investigation 路由（统一逻辑）
     if goto == "planner" and state.get("enable_background_investigation"):
         goto = "background_investigator"
 
-    # Set default values for state variables (in case they're not defined in legacy mode)
+    # 为状态变量设置默认值（以防在传统模式中未定义）
     if not enable_clarification:
         clarification_rounds = 0
         clarification_history = []
 
     clarified_research_topic_value = clarified_topic or research_topic
 
-    # clarified_research_topic: Complete clarified topic with all clarification rounds
+    # clarified_research_topic: 包含所有澄清轮次的完整澄清主题
+    # 返回最终的 Command，包含所有状态更新
     return Command(
         update={
             "messages": messages,
@@ -775,7 +877,10 @@ def coordinator_node(
 
 
 def reporter_node(state: State, config: RunnableConfig):
-    """Reporter node that write a final report."""
+    """Reporter node that write a final report.
+    
+    报告员节点：编写最终报告。
+    """
     logger.info("Reporter write final report")
     configurable = Configuration.from_runnable_config(config)
     current_plan = state.get("current_plan")
@@ -790,7 +895,7 @@ def reporter_node(state: State, config: RunnableConfig):
     invoke_messages = apply_prompt_template("reporter", input_, configurable, input_.get("locale", "en-US"))
     observations = state.get("observations", [])
 
-    # Add a reminder about the new report format, citation style, and table usage
+    # 添加关于新报告格式、引用样式和表格使用的提醒
     invoke_messages.append(
         HumanMessage(
             content="IMPORTANT: Structure your report according to the format in the prompt. Remember to include:\n\n1. Key Points - A bulleted list of the most important findings\n2. Overview - A brief introduction to the topic\n3. Detailed Analysis - Organized into logical sections\n4. Survey Note (optional) - For more comprehensive reports\n5. Key Citations - List all references at the end\n\nFor citations, DO NOT include inline citations in the text. Instead, place all citations in the 'Key Citations' section at the end using the format: `- [Source Title](URL)`. Include an empty line between each citation for better readability.\n\nPRIORITIZE USING MARKDOWN TABLES for data presentation and comparison. Use tables whenever presenting comparative data, statistics, features, or options. Structure tables with clear headers and aligned columns. Example table format:\n\n| Feature | Description | Pros | Cons |\n|---------|-------------|------|------|\n| Feature 1 | Description 1 | Pros 1 | Cons 1 |\n| Feature 2 | Description 2 | Pros 2 | Cons 2 |",
@@ -807,7 +912,7 @@ def reporter_node(state: State, config: RunnableConfig):
             )
         )
 
-    # Context compression
+    # 上下文压缩
     llm_token_limit = get_llm_token_limit_by_type(AGENT_LLM_MAP["reporter"])
     compressed_state = ContextManager(llm_token_limit).compress_messages(
         {"messages": observation_messages}
@@ -815,6 +920,7 @@ def reporter_node(state: State, config: RunnableConfig):
     invoke_messages += compressed_state.get("messages", [])
 
     logger.debug(f"Current invoke messages: {invoke_messages}")
+    # invoke: 调用 LLM 生成最终报告。
     response = get_llm_by_type(AGENT_LLM_MAP["reporter"]).invoke(invoke_messages)
     response_content = response.content
     logger.info(f"reporter response: {response_content}")
@@ -823,7 +929,10 @@ def reporter_node(state: State, config: RunnableConfig):
 
 
 def research_team_node(state: State):
-    """Research team node that collaborates on tasks."""
+    """Research team node that collaborates on tasks.
+    
+    研究团队节点：协作处理任务。
+    """
     logger.info("Research team is collaborating on tasks.")
     logger.debug("Entering research_team_node - coordinating research and coder agents")
     pass
@@ -831,36 +940,36 @@ def research_team_node(state: State):
 
 def validate_web_search_usage(messages: list, agent_name: str = "agent") -> bool:
     """
-    Validate if the agent has used the web search tool during execution.
+    验证代理在执行期间是否使用了网络搜索工具。
     
     Args:
-        messages: List of messages from the agent execution
-        agent_name: Name of the agent (for logging purposes)
+        messages: 来自代理执行的消息列表
+        agent_name: 代理名称（用于日志记录）
         
     Returns:
-        bool: True if web search tool was used, False otherwise
+        bool: 如果使用了网络搜索工具返回 True，否则返回 False
     """
     web_search_used = False
     
     for message in messages:
-        # Check for ToolMessage instances indicating web search was used
+        # 检查表示使用了网络搜索的 ToolMessage 实例
         if isinstance(message, ToolMessage) and message.name == "web_search":
             web_search_used = True
             logger.info(f"[VALIDATION] {agent_name} received ToolMessage from web_search tool")
             break
             
-        # Check for AIMessage content that mentions tool calls
+        # 检查提到工具调用的 AIMessage 内容
         if hasattr(message, 'tool_calls') and message.tool_calls:
             for tool_call in message.tool_calls:
                 if tool_call.get('name') == "web_search":
                     web_search_used = True
                     logger.info(f"[VALIDATION] {agent_name} called web_search tool")
                     break
-            # break outer loop if web search was used
+            # 如果使用了网络搜索，跳出外层循环
             if web_search_used:
                 break
                     
-        # Check for message name attribute
+        # 检查消息 name 属性
         if hasattr(message, 'name') and message.name == "web_search":
             web_search_used = True
             logger.info(f"[VALIDATION] {agent_name} used web_search tool")
@@ -875,7 +984,11 @@ def validate_web_search_usage(messages: list, agent_name: str = "agent") -> bool
 async def _execute_agent_step(
     state: State, agent, agent_name: str, config: RunnableConfig = None
 ) -> Command[Literal["research_team"]]:
-    """Helper function to execute a step using the specified agent."""
+    """Helper function to execute a step using the specified agent.
+    
+    执行代理步骤的辅助函数。
+    负责查找当前未执行的步骤，准备上下文（包括已完成步骤的结果），并调用相应的 Agent。
+    """
     logger.debug(f"[_execute_agent_step] Starting execution for agent: {agent_name}")
     
     current_plan = state.get("current_plan")
@@ -994,6 +1107,13 @@ async def _execute_agent_step(
         )
     
     try:
+        # ainvoke: LangChain Runnable 的异步调用方法。
+        # 这里调用的 agent 是一个 CompiledGraph (LangGraph 的编译产物) 或者是一个 Runnable。
+        # 如果是 Agent，它会执行 "ReAct" 循环：
+        # 1. LLM 思考 (Reasoning)
+        # 2. 生成工具调用 (Tool Call)
+        # 3. 执行工具 (Tool Execution)
+        # 4. 将结果反馈给 LLM，重复上述过程，直到生成最终回复。
         result = await agent.ainvoke(
             input=agent_input, config={"recursion_limit": recursion_limit}
         )

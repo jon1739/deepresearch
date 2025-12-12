@@ -2,7 +2,6 @@
 // SPDX-License-Identifier: MIT
 
 import { useTranslations } from 'next-intl';
-import { useMemo } from "react";
 
 import { SiteHeader } from "./chat/components/site-header";
 import { Jumbotron } from "./landing/components/jumbotron";
@@ -30,7 +29,9 @@ export default function HomePage() {
 }
 function Footer() {
   const t = useTranslations('footer');
-  const year = useMemo(() => new Date().getFullYear(), []);
+  // Use a constant year to avoid hydration mismatch
+  // The year won't change during a single page render
+  const year = 2025;
   return (
     <footer className="container mt-32 flex flex-col items-center justify-center">
       <hr className="from-border/0 via-border/70 to-border/0 m-0 h-px w-full border-none bg-gradient-to-r" />
