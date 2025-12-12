@@ -4,7 +4,6 @@ import { cn } from "~/lib/utils";
 import React, {
   useCallback,
   useEffect,
-  useMemo,
   useRef,
   useState,
 } from "react";
@@ -35,12 +34,11 @@ export const FlickeringGrid: React.FC<FlickeringGridProps> = ({
   const containerRef = useRef<HTMLDivElement>(null);
   const [isInView, setIsInView] = useState(false);
   const [canvasSize, setCanvasSize] = useState({ width: 0, height: 0 });
+  const [memoizedColor, setMemoizedColor] = useState<string>("rgba(0, 0, 0,");
 
-  const memoizedColor = useMemo(() => {
+  // Convert color to RGBA on client side only to avoid hydration mismatch
+  useEffect(() => {
     const toRGBA = (color: string) => {
-      if (typeof window === "undefined") {
-        return `rgba(0, 0, 0,`;
-      }
       const canvas = document.createElement("canvas");
       canvas.width = canvas.height = 1;
       const ctx = canvas.getContext("2d");
@@ -50,7 +48,7 @@ export const FlickeringGrid: React.FC<FlickeringGridProps> = ({
       const [r, g, b] = Array.from(ctx.getImageData(0, 0, 1, 1).data);
       return `rgba(${r}, ${g}, ${b},`;
     };
-    return toRGBA(color);
+    setMemoizedColor(toRGBA(color));
   }, [color]);
 
   const setupCanvas = useCallback(

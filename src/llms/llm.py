@@ -7,7 +7,12 @@ from pathlib import Path
 from typing import Any, Dict, get_args
 
 import httpx
+# BaseChatModel: LangChain 聊天模型的基类。
+# 所有具体的 LLM 实现（如 ChatOpenAI, ChatDeepSeek）都继承自此类。
+# 它定义了 invoke, ainvoke, stream, astream 等标准接口。
 from langchain_core.language_models import BaseChatModel
+# ChatDeepSeek, ChatGoogleGenerativeAI, ChatOpenAI:
+# LangChain 提供的具体模型集成类。它们封装了对各家 Model API 的调用逻辑。
 from langchain_deepseek import ChatDeepSeek
 from langchain_google_genai import ChatGoogleGenerativeAI
 from langchain_openai import AzureChatOpenAI, ChatOpenAI
@@ -18,13 +23,12 @@ from src.llms.providers.dashscope import ChatDashscope
 
 logger = logging.getLogger(__name__)
 
-# Cache for LLM instances
+# LLM 实例缓存
 _llm_cache: dict[LLMType, BaseChatModel] = {}
 
-# Allowed LLM configuration keys to prevent unexpected parameters from being passed
-# to LLM constructors (Issue #411 - SEARCH_ENGINE warning fix)
+# 允许的 LLM 配置键，以防止意外参数传递给 LLM 构造函数（Issue #411 - SEARCH_ENGINE 警告修复）
 ALLOWED_LLM_CONFIG_KEYS = {
-    # Common LLM configuration keys
+    # 通用 LLM 配置键
     "model",
     "api_key",
     "base_url",
@@ -45,36 +49,42 @@ ALLOWED_LLM_CONFIG_KEYS = {
     "logit_bias",
     "user",
     "seed",
-    # SSL and HTTP client settings
+    # SSL 和 HTTP 客户端设置
     "verify_ssl",
     "http_client",
     "http_async_client",
-    # Platform-specific keys
+    # 平台特定键
     "platform",
     "google_api_key",
-    # Azure-specific keys
+    # Azure 特定键
     "azure_endpoint",
     "azure_deployment",
     "api_version",
     "azure_ad_token",
     "azure_ad_token_provider",
-    # Dashscope/Doubao specific keys
+    # Dashscope/Doubao 特定键
     "extra_body",
-    # Token limit for context compression (removed before passing to LLM)
+    # 上下文压缩的令牌限制（传递给 LLM 前移除）
     "token_limit",
-    # Default headers
+    # 默认头信息
     "default_headers",
     "default_query",
 }
 
 
 def _get_config_file_path() -> str:
-    """Get the path to the configuration file."""
+    """Get the path to the configuration file.
+    
+    获取配置文件路径。
+    """
     return str((Path(__file__).parent.parent.parent / "conf.yaml").resolve())
 
 
 def _get_llm_type_config_keys() -> dict[str, str]:
-    """Get mapping of LLM types to their configuration keys."""
+    """Get mapping of LLM types to their configuration keys.
+    
+    获取 LLM 类型到其配置键的映射。
+    """
     return {
         "reasoning": "REASONING_MODEL",
         "basic": "BASIC_MODEL",
@@ -88,6 +98,10 @@ def _get_env_llm_conf(llm_type: str) -> Dict[str, Any]:
     Get LLM configuration from environment variables.
     Environment variables should follow the format: {LLM_TYPE}__{KEY}
     e.g., BASIC_MODEL__api_key, BASIC_MODEL__base_url
+    
+    从环境变量获取 LLM 配置。
+    环境变量应遵循格式: {LLM_TYPE}__{KEY}
+    例如, BASIC_MODEL__api_key, BASIC_MODEL__base_url
     """
     prefix = f"{llm_type.upper()}_MODEL__"
     conf = {}
@@ -99,7 +113,10 @@ def _get_env_llm_conf(llm_type: str) -> Dict[str, Any]:
 
 
 def _create_llm_use_conf(llm_type: LLMType, conf: Dict[str, Any]) -> BaseChatModel:
-    """Create LLM instance using configuration."""
+    """Create LLM instance using configuration.
+    
+    根据配置创建具体的 LangChain ChatModel 实例。
+    """
     llm_type_config_keys = _get_llm_type_config_keys()
     config_key = llm_type_config_keys.get(llm_type)
 
@@ -186,12 +203,17 @@ def _create_llm_use_conf(llm_type: LLMType, conf: Dict[str, Any]) -> BaseChatMod
         merged_conf["api_base"] = merged_conf.pop("base_url", None)
         return ChatDeepSeek(**merged_conf)
     else:
+        # ChatOpenAI: LangChain 的 OpenAI 模型包装器。
+        # 它可以用于任何兼容 OpenAI API 格式的模型（如 DeepSeek, Moonshot 等，只要修改 base_url 即可）。
         return ChatOpenAI(**merged_conf)
 
 
 def get_llm_by_type(llm_type: LLMType) -> BaseChatModel:
     """
     Get LLM instance by type. Returns cached instance if available.
+    
+    获取指定类型的 LLM 实例（单例模式缓存）。
+    返回的对象遵循 LangChain 的 BaseChatModel 接口。
     """
     if llm_type in _llm_cache:
         return _llm_cache[llm_type]

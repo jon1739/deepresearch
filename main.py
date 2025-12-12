@@ -24,6 +24,9 @@ def ask(
     max_clarification_rounds=None,
 ):
     """Run the agent workflow with the given question.
+    
+    运行代理工作流。这是实际调用 LangGraph 工作流的入口函数。
+    它调用 src.workflow.run_agent_workflow_async 来启动异步图执行。
 
     Args:
         question: The user's query or request
